@@ -1,0 +1,753 @@
+# Edge Publish: makes one Edge release public (#11489).
+#
+# THIS FILE RUNS IN actualyze-ai/edge, NOT IN atlas. Its reviewed source is
+# here, under .github/ so release-approvers review every change; atlas's
+# Actions never run it (it is not under .github/workflows). It is copied to
+# actualyze-ai/edge/.github/workflows/publish.yml when that repo is set up
+# and on every change (docs/RELEASES.md, "Edge Releases").
+#
+# Why the edge repo: GHCR takes pushes only from a classic PAT or a
+# repository's GITHUB_TOKEN. Run here, the job writes the public packages,
+# which are linked to actualyze-ai/edge, with this repo's own short-lived
+# GITHUB_TOKEN: no long-lived PAT exists, and atlas, whose workflows run on
+# every branch, has no write access to the public packages. The remaining
+# bypass, a branch workflow in THIS repo using its GITHUB_TOKEN, is closed by
+# who can push here: release-approvers only.
+#
+# Write tokens never run atlas code. The `check` job runs atlas `main`'s
+# planner and verifier with read-only tokens and hands the plan on as an
+# artifact; `copy` and `release`, which hold this repo's packages:write and
+# contents:write, run only the inline steps in this file (and the pinned
+# oras and gh), so a change to atlas `main` outside its release-approver
+# paths cannot reach a write token.
+#
+# Flow: atlas's edge-publish.yml dispatches it with a release tag and the
+# requesting release-approver; `approve` waits on the `edge-public-release`
+# environment (required reviewers release-approvers, prevent self-review,
+# deployment branches: main only) and refuses an approval by the requester;
+# then
+#   check   (read-only) checks out atlas main, plans
+#           (scripts/release-train/edge-publish.mjs: name, train, not already
+#           public, artifact and sidecar, notes; no prod-version gate, since
+#           version compatibility is enforced when an Edge service connects),
+#           verifies the source strictly with scripts/verify-atlas-edge.sh at
+#           the planned digest, and binds the digest to the tag's own build
+#           (exact signing identity, provenance naming the tag and commit);
+#   copy    (packages:write) copies sidecar then artifact by digest and reads
+#           each back;
+#   verify-public (no registry login) verifies the public copy anonymously,
+#           as a customer would, at the planned digest;
+#   release (contents:write) creates the GitHub Release here and prints the
+#           published-versions entry and the staff-config commands a person
+#           runs to record it (#11489 8f: CI holds no prod config credential).
+#
+# Usage: a release-approver dispatches it from atlas
+# (gh workflow run edge-publish.yml -R actualyze-ai/atlas -f tag=operator/vX.Y.Z),
+# which passes requested_by; another release-approver then approves the
+# pending deployment on the run here (an approval by the requester is refused).
+name: Edge Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "atlas release tag: operator/vX.Y.Z, inference-relay/vX.Y.Z or chart-operator/vX.Y.Z"
+        required: true
+        type: string
+      # Set by atlas's edge-publish.yml, which dispatches this workflow with
+      # the release app's token: the run's actor is then the app, so the
+      # environment's prevent-self-review cannot see who asked. The approve
+      # job refuses an approval by this person.
+      requested_by:
+        description: "the atlas release-approver who dispatched the publication (set by atlas's edge-publish.yml)"
+        required: false
+        type: string
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+
+env:
+  # Pinned here, not read from atlas: the write jobs run nothing from atlas.
+  ORAS_VERSION: "1.2.0"
+  COSIGN_VERSION: "v3.0.5"
+
+jobs:
+  # GitHub auto-creates a policy-less environment the first time a job names
+  # one that does not exist, which would let the first dispatch approve
+  # itself. Refuse until the environment is configured.
+  environment-exists:
+    name: Require the edge-public-release environment
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Look the environment up
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh api "repos/${GITHUB_REPOSITORY}/environments/edge-public-release" --jq .name; then
+            echo "::error::the edge-public-release environment does not exist on ${GITHUB_REPOSITORY}; refusing (it would be auto-created without reviewers)"
+            exit 1
+          fi
+
+  # The change-control gate. No concurrency group: a run waiting for approval
+  # must not hold the lock the later jobs take (cli-publish.yml's split).
+  approve:
+    name: Approve Edge publication
+    needs: environment-exists
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: edge-public-release
+    permissions:
+      actions: read
+    steps:
+      # Jeff's ruling on #11489: a release-approver approves, never the one
+      # who asked. A run atlas dispatched names its requester; a run
+      # dispatched here by hand is checked by the environment itself, and
+      # by this step too.
+      - name: Refuse an approval by the requester
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # github.actor is who dispatched the run and never changes on a
+          # re-run; github.triggering_actor is whoever started this attempt.
+          ACTOR: ${{ github.actor }}
+          TRIGGERING: ${{ github.triggering_actor }}
+          REQUESTED_BY: ${{ inputs.requested_by }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          requester="$ACTOR"
+          if [[ "$ACTOR" == *"[bot]" ]]; then
+            if [ -z "$REQUESTED_BY" ]; then
+              echo "::error::dispatched by ${ACTOR} without requested_by; dispatch through atlas's edge-publish.yml"
+              exit 1
+            fi
+            requester="$REQUESTED_BY"
+          fi
+          approvers="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/approvals" \
+            --jq '[.[] | select(.state == "approved") | .user.login] | join(" ")')"
+          if [ -z "$approvers" ]; then
+            echo "::error::no recorded approval for this run"
+            exit 1
+          fi
+          lower() { tr '[:upper:]' '[:lower:]' <<<"$1"; }
+          for approver in $approvers; do
+            if [ "$(lower "$approver")" = "$(lower "$requester")" ]; then
+              echo "::error::${approver} requested this publication and cannot also approve it"
+              exit 1
+            fi
+            # A re-runner who is a person cannot approve the attempt they started.
+            if [[ "$TRIGGERING" != *"[bot]" ]] && [ "$(lower "$approver")" = "$(lower "$TRIGGERING")" ]; then
+              echo "::error::${approver} started this attempt and cannot also approve it"
+              exit 1
+            fi
+          done
+          echo "Requested by ${requester}; approved by ${approvers}"
+
+      - name: Validate tag input
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^(operator|inference-relay|chart-operator)/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must be operator/vX.Y.Z, inference-relay/vX.Y.Z or chart-operator/vX.Y.Z, got '$TAG'"
+            exit 1
+          fi
+
+  check:
+    name: Plan and verify (read-only)
+    needs: approve
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The atlas read App's secrets live only in this reviewer-less,
+    # main-only environment, so a branch copy of this file cannot read atlas.
+    environment: release-automation
+    concurrency:
+      group: edge-public-release
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      packages: read # the private atlas packages (read granted to this repo)
+    steps:
+      - name: Mint the atlas read token
+        id: atlas-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.ATLAS_READ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ATLAS_READ_APP_PRIVATE_KEY }}
+          owner: actualyze-ai
+          repositories: |
+            atlas
+          permission-contents: read
+
+      # atlas main: the planner, the verifier and the notes, with every tag
+      # and the `release` branch for the train check.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: actualyze-ai/atlas
+          ref: main
+          path: atlas
+          fetch-depth: 0
+          token: ${{ steps.atlas-token.outputs.token }}
+          persist-credentials: false
+
+      - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+        with:
+          version: ${{ env.ORAS_VERSION }}
+
+      - name: Read cosign's version from atlas's Makefile
+        id: versions
+        working-directory: atlas
+        run: echo "COSIGN_VERSION=$(grep '^COSIGN_VERSION' Makefile | sed 's/.*:= *//')" >> "$GITHUB_OUTPUT"
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: ${{ steps.versions.outputs.COSIGN_VERSION }}
+
+      - name: Log in to GHCR (read)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | oras login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          echo "$TOKEN" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Plan (every guard; nothing is written)
+        working-directory: atlas
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          node scripts/release-train/edge-publish.mjs plan --tag "$TAG" > ../plan.json
+          jq -r '"Planned \(.tag): \(.source)@\(.digest) -> \(.target)"' ../plan.json
+
+      # The customer recipe, strictly, and only if it verified the planned
+      # digest (it prints the digest it resolved and pinned).
+      - name: Verify the private source strictly
+        working-directory: atlas
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mapfile -t args < <(jq -r '.verifyArgs[]' ../plan.json)
+          scripts/verify-atlas-edge.sh --registry ghcr.io/actualyze-ai "${args[@]}" | tee ../verify-source.log
+          grep -qF "$(jq -r '"resolved \(.source):\(.version) -> \(.digest)"' ../plan.json)" ../verify-source.log || {
+            echo "::error::the verifier did not verify the planned digest"
+            exit 1
+          }
+
+      # Beyond the customer recipe: the planned digest is this tag's own
+      # build (exact signing identity; provenance naming the tag and its
+      # commit), and the tag still resolves to it.
+      - name: Bind the digest to the release tag
+        working-directory: atlas
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-train/edge-publish.mjs bind --plan ../plan.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: plan.json
+          retention-days: 7
+
+  copy:
+    name: Copy to the public packages
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: edge-public-release-write
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      packages: write # the public packages linked to this repo
+    # The values the later jobs use, derived from the approved tag and checked
+    # against the plan here; they never read the plan's own fields for these.
+    outputs:
+      source: ${{ steps.expect.outputs.source }}
+      target: ${{ steps.expect.outputs.target }}
+      version: ${{ steps.expect.outputs.version }}
+      digest: ${{ steps.expect.outputs.digest }}
+      commit: ${{ steps.expect.outputs.commit }}
+      flag: ${{ steps.expect.outputs.flag }}
+      name: ${{ steps.expect.outputs.name }}
+      key: ${{ steps.expect.outputs.key }}
+      referrers: ${{ steps.copy.outputs.referrers }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+
+      - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+        with:
+          version: ${{ env.ORAS_VERSION }}
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      # The plan comes from atlas main, whose planner is not all under
+      # release-approver review. So this job derives what it may publish
+      # from the approved tag alone and checks the plan against it: the
+      # plan can narrow a publication, never redirect it.
+      - name: Check the plan against the approved tag
+        id: expect
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          component="${TAG%/v*}"
+          version="${TAG##*/v}"
+          case "$component" in
+            operator) path="actualyze-operator"; workflow="image"; kind="image"; flag="--operator-version"; key="operator.published-versions" ;;
+            inference-relay) path="actualyze-inference-relay"; workflow="image"; kind="image"; flag="--air-version"; key="inference-relay.published-versions" ;;
+            chart-operator) path="helm/actualyze-operator"; workflow="chart-publish"; kind="chart"; flag="--operator-chart-version"; key="" ;;
+            *) echo "::error::not an Edge component: $component"; exit 1 ;;
+          esac
+          source="ghcr.io/actualyze-ai/${path}"
+          target="ghcr.io/actualyze-ai/edge/${path}"
+          fail=""
+          [ "$(jq -r .tag plan.json)" = "$TAG" ] || fail="$fail tag"
+          [ "$(jq -r .version plan.json)" = "$version" ] || fail="$fail version"
+          [ "$(jq -r .source plan.json)" = "$source" ] || fail="$fail source"
+          [ "$(jq -r .target plan.json)" = "$target" ] || fail="$fail target"
+          [ "$(jq -r .kind plan.json)" = "$kind" ] || fail="$fail kind"
+          [ "$(jq -c .verifyArgs plan.json)" = "$(jq -cn --arg f "$flag" --arg v "$version" '[$f, $v]')" ] || fail="$fail verifyArgs"
+          [[ "$(jq -r .commit plan.json)" =~ ^[0-9a-f]{40}$ ]] || fail="$fail commit"
+          for d in digest sidecarDigest; do
+            [[ "$(jq -r ".$d" plan.json)" =~ ^sha256:[0-9a-f]{64}$ ]] || fail="$fail $d"
+          done
+          if [ -n "$fail" ]; then
+            echo "::error::the plan does not match $TAG:$fail"
+            exit 1
+          fi
+          {
+            echo "commit=$(jq -r .commit plan.json)"
+            echo "source=$source"
+            echo "target=$target"
+            echo "version=$version"
+            echo "digest=$(jq -r .digest plan.json)"
+            echo "flag=$flag"
+            echo "kind=$kind"
+            echo "name=${path##*/}"
+            echo "key=$key"
+            echo "identity=^https://github\\.com/actualyze-ai/atlas/\\.github/workflows/${workflow}\\.yml@refs/tags/${TAG//./\\.}\$"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Copy sidecar then artifact by digest, reading each back
+        id: copy
+        env:
+          TOKEN: ${{ github.token }}
+          # gh reads only GH_TOKEN or GITHUB_TOKEN (the provenance check).
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          KIND: ${{ steps.expect.outputs.kind }}
+          SOURCE: ${{ steps.expect.outputs.source }}
+          TARGET: ${{ steps.expect.outputs.target }}
+          VERSION: ${{ steps.expect.outputs.version }}
+          IDENTITY: ${{ steps.expect.outputs.identity }}
+        run: |
+          echo "$TOKEN" | oras login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          echo "$TOKEN" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          digest="$(jq -r .digest plan.json)"
+          sidecar="$(jq -r .sidecarDigest plan.json)"
+
+          # The artifact is this tag's own signed build, checked here with
+          # this file's cosign, not atlas's verifier.
+          cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "$IDENTITY" "${SOURCE}@${digest}" > /dev/null
+
+          # The sidecar is unsigned, so its bytes are held to exactly what
+          # scripts/publish-sidecar.sh pushes, leaving no room for other bytes:
+          #   - the manifest is one compact JSON document with no duplicate key
+          #     (its bytes equal their `jq -c` re-serialization; oras writes
+          #     compact JSON in struct order, which jq keeps), of bounded size;
+          #   - schemaVersion 2, the OCI manifest type, the sidecar artifact
+          #     type, only the created annotation (an RFC 3339 timestamp);
+          #   - exactly one layer, the OCI empty descriptor, with no data or
+          #     the empty object's ("e30=");
+          #   - a config whose digest is that of the canonical
+          #     {"sha256":"<hex>","subjectTag":"<version>"} (JSON.stringify).
+          # It is copied without referrers.
+          # BEGIN sidecar-check
+          manifest="$(oras manifest fetch "${SOURCE}@${sidecar}")"
+          if [ "${#manifest}" -gt 2048 ]; then
+            echo "::error::the sidecar manifest is ${#manifest} bytes; a digest sidecar is far smaller"
+            exit 1
+          fi
+          if [ "$(jq -sc 'if length == 1 then .[0] else null end' <<<"$manifest")" != "$manifest" ]; then
+            echo "::error::the sidecar manifest is not one compact JSON document without duplicate keys"
+            exit 1
+          fi
+          canonical="$(printf '{"sha256":"%s","subjectTag":"%s"}' "${digest#sha256:}" "$VERSION")"
+          config_digest="sha256:$(printf '%s' "$canonical" | sha256sum | cut -d' ' -f1)"
+          if ! jq -e --arg cfg "$config_digest" --argjson size "${#canonical}" '
+                (keys - ["schemaVersion", "mediaType", "artifactType", "config", "layers", "annotations"] | length == 0)
+                and .schemaVersion == 2
+                and .mediaType == "application/vnd.oci.image.manifest.v1+json"
+                and .artifactType == "application/vnd.actualyze.sha256-sidecar.v1+json"
+                and ((.annotations // {}) | keys - ["org.opencontainers.image.created"] | length == 0)
+                and ((.annotations // {})["org.opencontainers.image.created"] // "2000-01-01T00:00:00Z"
+                  | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$"))
+                and (.config | keys - ["mediaType", "digest", "size"] | length == 0)
+                and .config.mediaType == "application/vnd.actualyze.sha256-sidecar.v1+json"
+                and .config.digest == $cfg and .config.size == $size
+                and (.layers | length == 1)
+                and (.layers[0]
+                  | (keys - ["mediaType", "digest", "size", "data"] | length == 0)
+                  and .mediaType == "application/vnd.oci.empty.v1+json"
+                  and .digest == "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+                  and .size == 2
+                  and ((.data // "e30=") == "e30="))' <<<"$manifest" > /dev/null; then
+            echo "::error::the sidecar ${SOURCE}@${sidecar} is not exactly the digest sidecar for ${VERSION} at ${digest}"
+            exit 1
+          fi
+          # END sidecar-check
+
+          # BEGIN referrer-check
+          # The signed digest does not cover what is attached to it: anyone who
+          # can write the private package could attach an artifact, and a
+          # recursive copy would publish it. So list every referrer now, before
+          # anything is copied, and authenticate each one on its own against
+          # this tag's build; one that is not a sigstore bundle of an expected
+          # kind, or does not verify, stops the release. Only the referrers
+          # listed and verified here are copied, by digest.
+          bundle_type="application/vnd.dev.sigstore.bundle.v0.3+json"
+          # The kind this tag must be, from the expect step, never the plan.
+          kind="$KIND"
+          : > referrers.txt
+          : > bundle-layers.txt
+          seen_signature=no; seen_sbom=no; seen_provenance=no
+          subject_desc="$(oras manifest fetch --descriptor "${SOURCE}@${digest}")"
+          subject_type="$(jq -r .mediaType <<<"$subject_desc")"
+          subject_size="$(jq -r .size <<<"$subject_desc")"
+          while read -r ref_digest; do
+            [ -n "$ref_digest" ] || continue
+            if [[ ! "$ref_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::referrer digest '${ref_digest}' is malformed"
+              exit 1
+            fi
+            ref_manifest="$(oras manifest fetch "${SOURCE}@${ref_digest}")"
+            # Small, and one compact document jq re-serializes byte for byte:
+            # duplicate keys (jq keeps the last) or padding could hide bytes
+            # the checks below never see but the copy would publish.
+            if [ "${#ref_manifest}" -gt 4096 ] \
+                || [ "$(jq -sc 'if length == 1 then .[0] else null end' <<<"$ref_manifest")" != "$ref_manifest" ]; then
+              echo "::error::referrer ${ref_digest} is not one small compact manifest without duplicate keys; refusing to publish"
+              exit 1
+            fi
+            # The whole manifest is unsigned, so its shape is held to exactly
+            # what cosign and actions/attest write: no config bytes, one
+            # bundle layer, and no metadata but the known keys.
+            if ! jq -e --arg d "$digest" --arg t "$bundle_type" \
+                --arg smt "$subject_type" --argjson ssz "$subject_size" '
+                def only(k): (keys - k | length) == 0;
+                only(["schemaVersion", "mediaType", "artifactType", "config", "layers", "subject", "annotations"])
+                and .schemaVersion == 2
+                and .mediaType == "application/vnd.oci.image.manifest.v1+json"
+                and .artifactType == $t
+                and (.config | only(["mediaType", "digest", "size", "artifactType"]))
+                and .config.mediaType == "application/vnd.oci.empty.v1+json"
+                and .config.digest == "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+                and .config.size == 2
+                and ((.config.artifactType // $t) == $t)
+                and (.subject | only(["mediaType", "digest", "size"]))
+                and .subject.digest == $d and .subject.mediaType == $smt and .subject.size == $ssz
+                and (.layers | length) == 1
+                and (.layers[0] | only(["mediaType", "digest", "size", "annotations"]))
+                and .layers[0].mediaType == $t
+                and ((.layers[0].annotations // {}) | only(["org.opencontainers.image.title"]))
+                and ((.layers[0].annotations["org.opencontainers.image.title"]
+                  // ("sha256-" + (.layers[0].digest | ltrimstr("sha256:")) + ".sigstore.json"))
+                  == ("sha256-" + (.layers[0].digest | ltrimstr("sha256:")) + ".sigstore.json"))
+                and ((.annotations // {}) | only(["dev.sigstore.bundle.content", "dev.sigstore.bundle.predicateType", "org.opencontainers.image.created"]))
+                and ((.annotations["dev.sigstore.bundle.content"] // "dsse-envelope") == "dsse-envelope")
+                and ((.annotations["org.opencontainers.image.created"] // "2000-01-01T00:00:00Z")
+                  | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"))' <<<"$ref_manifest" > /dev/null; then
+              echo "::error::referrer ${ref_digest} of ${SOURCE}@${digest} is not a sigstore bundle on this digest; refusing to publish"
+              exit 1
+            fi
+            # One referrer per bundle: copies of one genuine bundle could each
+            # carry their own unsigned bytes.
+            layer_digest="$(jq -r '.layers[0].digest' <<<"$ref_manifest")"
+            if grep -qxF "$layer_digest" bundle-layers.txt; then
+              echo "::error::referrer ${ref_digest} reuses bundle ${layer_digest}; refusing to publish"
+              exit 1
+            fi
+            echo "$layer_digest" >> bundle-layers.txt
+            rm -f bundle.json
+            oras blob fetch "${SOURCE}@${layer_digest}" --output bundle.json
+            # The kind comes from the signed payload, never from an annotation.
+            predicate="$(jq -r '.dsseEnvelope.payload | @base64d | fromjson | .predicateType' bundle.json 2>/dev/null || true)"
+            annotated="$(jq -r '.annotations["dev.sigstore.bundle.predicateType"] // empty' <<<"$ref_manifest")"
+            if [ -n "$annotated" ] && [ "$annotated" != "$predicate" ]; then
+              echo "::error::referrer ${ref_digest} is annotated ${annotated} but signs ${predicate}; refusing to publish"
+              exit 1
+            fi
+            case "$predicate" in
+              https://sigstore.dev/cosign/sign/v1 | https://spdx.dev/Document)
+                type=spdxjson
+                [ "$predicate" = https://spdx.dev/Document ] || type="$predicate"
+                if ! cosign verify-blob-attestation --bundle bundle.json --new-bundle-format \
+                    --type "$type" --certificate-identity-regexp "$IDENTITY" \
+                    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                    --digest "${digest#sha256:}" --digestAlg sha256 > /dev/null; then
+                  echo "::error::referrer ${ref_digest} (${predicate}) does not verify as ${TAG}'s build; refusing to publish"
+                  exit 1
+                fi
+                if [ "$predicate" = https://spdx.dev/Document ]; then seen_sbom=yes; else seen_signature=yes; fi
+                ;;
+              https://slsa.dev/provenance/v1)
+                if ! gh attestation verify "oci://${SOURCE}@${digest}" --bundle bundle.json \
+                    --repo actualyze-ai/atlas \
+                    --signer-workflow actualyze-ai/atlas/.github/workflows/image.yml \
+                    --source-ref "refs/tags/${TAG}" > /dev/null; then
+                  echo "::error::referrer ${ref_digest} (provenance) does not verify as ${TAG}'s build; refusing to publish"
+                  exit 1
+                fi
+                seen_provenance=yes
+                ;;
+              *)
+                echo "::error::referrer ${ref_digest} carries '${predicate}', not a signature, SBOM or provenance; refusing to publish"
+                exit 1
+                ;;
+            esac
+            echo "$ref_digest" >> referrers.txt
+          done < <(oras discover --format json "${SOURCE}@${digest}" | jq -r '.manifests // [] | .[].digest')
+          missing=""
+          [ "$seen_signature" = yes ] || missing="$missing signature"
+          if [ "$kind" = image ]; then
+            [ "$seen_sbom" = yes ] || missing="$missing SBOM"
+            [ "$seen_provenance" = yes ] || missing="$missing provenance"
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::${SOURCE}@${digest} lacks a verified${missing}; refusing to publish"
+            exit 1
+          fi
+          sort -u -o referrers.txt referrers.txt
+          # END referrer-check
+
+          # Each public tag: absent (only a confirmed not-found counts; any
+          # other error stops, so a transient failure never overwrites), or
+          # already at the planned digest (an earlier attempt, kept); any
+          # other digest is refused. So "Re-run failed jobs" resumes safely.
+          tag_state() { # <tag> <want> -> "absent" | "held"
+            local out have
+            if out="$(oras manifest fetch --descriptor "${TARGET}:$1" 2>&1)"; then
+              have="$(jq -r .digest <<<"$out")"
+              if [ "$have" = "$2" ]; then
+                echo held
+                return
+              fi
+              echo "::error::${TARGET}:$1 is public at ${have}, not $2; public tags are never moved" >&2
+              return 1
+            elif ! grep -qiE 'not found|NAME_UNKNOWN|MANIFEST_UNKNOWN' <<<"$out"; then
+              echo "::error::could not tell whether ${TARGET}:$1 exists: ${out}" >&2
+              return 1
+            fi
+            echo absent
+          }
+          sidecar_tag="$(tag_state "${VERSION}-sha256" "$sidecar")"
+          version_tag="$(tag_state "$VERSION" "$digest")"
+
+          # Everything by digest first, untagged: the artifact (never
+          # recursively), each verified referrer, the sidecar. The public tags
+          # come last, so a public version never exists without its signature,
+          # SBOMs and provenance.
+          copy_digest() { # <digest>
+            if oras manifest fetch --descriptor "${TARGET}@$1" > /dev/null 2>&1; then
+              echo "${TARGET}@$1 is already there (an earlier attempt)"
+              return
+            fi
+            oras cp "${SOURCE}@$1" "${TARGET}@$1"
+          }
+          copy_digest "$digest"
+          while read -r ref_digest; do
+            copy_digest "$ref_digest"
+          done < referrers.txt
+          copy_digest "$sidecar"
+          [ "$sidecar_tag" = held ] || oras tag "${TARGET}@${sidecar}" "${VERSION}-sha256"
+          [ "$version_tag" = held ] || oras tag "${TARGET}@${digest}" "$VERSION"
+          for pair in "${VERSION}-sha256 ${sidecar}" "${VERSION} ${digest}"; do
+            read -r tag want <<<"$pair"
+            copied="$(oras manifest fetch --descriptor "${TARGET}:${tag}" | jq -r .digest)"
+            if [ "$copied" != "$want" ]; then
+              echo "::error::${TARGET}:${tag} reads back ${copied}, not ${want}"
+              exit 1
+            fi
+          done
+          echo "referrers=$(paste -sd, referrers.txt)" >> "$GITHUB_OUTPUT"
+
+  verify-public:
+    name: Verify the public copy anonymously
+    needs: copy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The atlas read App's secrets (to fetch the verifier) live only here.
+    environment: release-automation
+    permissions: {}
+    steps:
+      # The customer verifier, read from atlas main (read-only; this job holds
+      # no write token and no registry login).
+      - name: Mint the atlas read token
+        id: atlas-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.ATLAS_READ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ATLAS_READ_APP_PRIVATE_KEY }}
+          owner: actualyze-ai
+          repositories: atlas
+          permission-contents: read
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: actualyze-ai/atlas
+          ref: main
+          path: atlas
+          sparse-checkout: |
+            scripts/verify-atlas-edge.sh
+            Makefile
+          sparse-checkout-cone-mode: false
+          token: ${{ steps.atlas-token.outputs.token }}
+          persist-credentials: false
+
+      - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+        with:
+          version: ${{ env.ORAS_VERSION }}
+
+      - name: Read cosign's version from atlas's Makefile
+        id: versions
+        run: echo "COSIGN_VERSION=$(grep '^COSIGN_VERSION' atlas/Makefile | sed 's/.*:= *//')" >> "$GITHUB_OUTPUT"
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: ${{ steps.versions.outputs.COSIGN_VERSION }}
+
+      # No registry login: an empty Docker config, so oras and cosign pull
+      # anonymously, as a customer would. A package still private fails here.
+      # GH_TOKEN serves gh's attestation trust root only.
+      # Its arguments are the copy job's, derived from the approved tag; the
+      # plan's own fields are not used here.
+      - name: Verify the public copy anonymously, at the planned digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.copy.outputs.target }}
+          VERSION: ${{ needs.copy.outputs.version }}
+          DIGEST: ${{ needs.copy.outputs.digest }}
+          FLAG: ${{ needs.copy.outputs.flag }}
+        run: |
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous-docker"
+          mkdir -p "$DOCKER_CONFIG"
+          atlas/scripts/verify-atlas-edge.sh --registry ghcr.io/actualyze-ai/edge "$FLAG" "$VERSION" | tee verify-public.log
+          grep -qF "resolved ${TARGET}:${VERSION} -> ${DIGEST}" verify-public.log || {
+            echo "::error::the public copy did not verify at the planned digest"
+            exit 1
+          }
+
+      # BEGIN exact-referrers
+      # The verifier asks only that the required referrers exist; the public
+      # digest must also carry nothing else: exactly the set copy verified.
+      - name: The public copy carries exactly the verified referrers
+        env:
+          TARGET: ${{ needs.copy.outputs.target }}
+          DIGEST: ${{ needs.copy.outputs.digest }}
+          REFERRERS: ${{ needs.copy.outputs.referrers }}
+        run: |
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous-docker"
+          want="$(tr ',' '\n' <<<"$REFERRERS" | sed '/^$/d' | sort -u)"
+          have="$(oras discover --format json "${TARGET}@${DIGEST}" | jq -r '.manifests // [] | .[].digest' | sort -u)"
+          if [ -z "$want" ] || [ "$want" != "$have" ]; then
+            echo "::error::${TARGET}@${DIGEST} carries referrers other than the verified set"
+            diff <(printf '%s\n' "$want") <(printf '%s\n' "$have") || true
+            exit 1
+          fi
+          echo "Public referrers match the verified set ($(wc -l <<<"$have" | tr -d ' '))"
+      # END exact-referrers
+
+  release:
+    name: Create the GitHub Release
+    needs: [copy, verify-public]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the GitHub Release on this repo
+    steps:
+      # Only the notes come from the plan; everything else is the copy job's,
+      # derived from the approved tag.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+
+      - name: Create the GitHub Release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ needs.copy.outputs.target }}
+          VERSION: ${{ needs.copy.outputs.version }}
+          DIGEST: ${{ needs.copy.outputs.digest }}
+          FLAG: ${{ needs.copy.outputs.flag }}
+          NAME: ${{ needs.copy.outputs.name }}
+        run: |
+          {
+            jq -r .notes plan.json
+            printf '\n## Artifact\n\n`%s:%s`\n\nDigest: `%s`\n\n' "$TARGET" "$VERSION" "$DIGEST"
+            printf '## Verify before installing\n\n```sh\n./verify-atlas-edge.sh --registry ghcr.io/actualyze-ai/edge %s %s\n```\n' "$FLAG" "$VERSION"
+          } > notes.md
+          # Resumable: a release an earlier attempt created (its response
+          # lost, or a later step failed) is reused; only a confirmed
+          # not-found creates one, and any other error stops.
+          if out="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1)"; then
+            [ "$(jq -r .tagName <<<"$out")" = "$TAG" ] || { echo "::error::release lookup for ${TAG} returned another tag"; exit 1; }
+            echo "The release for ${TAG} exists already (an earlier attempt); reusing it"
+          elif grep -qi 'release not found' <<<"$out"; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target main \
+              --title "${NAME} ${VERSION}" --notes-file notes.md
+          else
+            echo "::error::could not tell whether the release for ${TAG} exists: ${out}"
+            exit 1
+          fi
+          published_at="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json publishedAt --jq .publishedAt)"
+          {
+            echo "url=https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+            echo "published_at=${published_at}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Job summary and the published-versions record
+        env:
+          TAG: ${{ inputs.tag }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+          PUBLISHED_AT: ${{ steps.release.outputs.published_at }}
+          SOURCE: ${{ needs.copy.outputs.source }}
+          COMMIT: ${{ needs.copy.outputs.commit }}
+          TARGET: ${{ needs.copy.outputs.target }}
+          VERSION: ${{ needs.copy.outputs.version }}
+          DIGEST: ${{ needs.copy.outputs.digest }}
+          KEY: ${{ needs.copy.outputs.key }}
+        run: |
+          {
+            echo "## Published ${TAG}"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| Source | \`${SOURCE}@${DIGEST}\` |"
+            echo "| Public | \`${TARGET}:${VERSION}\` (same digest) |"
+            echo "| Commit (the tag's, from the plan) | \`${COMMIT}\` |"
+            echo "| Release | ${RELEASE_URL} |"
+            echo
+            if [ -n "$KEY" ]; then
+              # publishedAt starts the customers' upgrade delay (D3); an
+              # entry without it is never an automatic upgrade target.
+              # The release's own publication time: stable across re-runs.
+              published_at="$PUBLISHED_AT"
+              entry="$(jq -cn --arg v "$VERSION" --arg url "$RELEASE_URL" --arg d "$DIGEST" --arg t "$published_at" '{version: $v, releaseNotesUrl: $url, digest: $d, publishedAt: $t}')"
+              echo "### Record it in prod (#11489 8f; a person runs this, not CI)"
+              echo
+              echo '```sh'
+              echo "current=\"\$(aai staff-config inspect --key ${KEY} --json | jq -ce '[.items[] | select(.configKey == \"${KEY}\" and .scope == \"global\")][0].effectiveValue')\""
+              echo "new=\"\$(jq -c --argjson e '${entry}' '([.[] | select(.version == \$e.version)][0].publishedAt // null) as \$old | [.[] | select(.version != \$e.version)] + [\$e + (if \$old then {publishedAt: \$old} else {} end)] | sort_by(.version | split(\".\") | map(tonumber))' <<<\"\$current\")\""
+              echo "aai staff-config set-default ${KEY} --value \"\$new\" \\"
+              echo "  --reason \"Published ${TAG} (#11489)\" --reason-class operator_decision"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
